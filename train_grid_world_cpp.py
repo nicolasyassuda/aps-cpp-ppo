@@ -6,6 +6,8 @@ import gymnasium as gym
 from gymnasium_env.grid_world_cpp import GridWorldCPPEnv
 from stable_baselines3 import PPO
 from stable_baselines3.common.env_checker import check_env
+from stable_baselines3.common.env_util import make_vec_env
+from stable_baselines3.common.vec_env import SubprocVecEnv
 from stable_baselines3.common.logger import configure
 from datetime import datetime
 import sys
@@ -26,8 +28,8 @@ elif sys.argv[1] in ['train','curriculum']:
         print("Usage for training: python train_grid_world_cpp.py train|curriculum dim obstacles max_steps total_timesteps")
         sys.exit(1)
 elif sys.argv[1] in ['test', 'run']:
-    if len(sys.argv) != 4:
-        print("Usage for testing/running: python train_grid_world_cpp.py test|run dim obstacles")
+    if len(sys.argv) != 5:
+        print("Usage for testing/running: python train_grid_world_cpp.py test|run dim obstacles max_steps")
         sys.exit(1)
 
 # --- Hyperparameters ---
@@ -35,8 +37,12 @@ mode = sys.argv[1]
 DIM = int(sys.argv[2]) # 5, 10, 20
 OBSTACLES = int(sys.argv[3]) # 3, 12, 48
 MAX_STEPS = int(sys.argv[4]) # 200, 500, 1000
-TOTAL_TIMESTEPS = int(sys.argv[5]) # 500_000
+TOTAL_TIMESTEPS = int(sys.argv[5]) if mode in ('train', 'curriculum') else None  # 500_000
 ENTROPY_COEF = 0.05
+N_ENVS = 8           # parallel env workers (SubprocVecEnv)
+N_STEPS = 512        # rollout steps per env per update -> buffer = N_STEPS * N_ENVS
+BATCH_SIZE = 512     # minibatch size for SGD updates on the GPU
+DEVICE = "cuda"      # set to "cpu" to compare; "cuda" needs vec envs to pay off
 # -----------------------
 
 try:
@@ -50,17 +56,37 @@ except Exception:
 
 
 if mode == 'train':
-    print("--- Starting CPP Training ---")
-    env = gym.make(
+    print(f"--- Starting CPP Training (n_envs={N_ENVS}, device={DEVICE}) ---")
+
+    check_env(gym.make(
         "gymnasium_env/GridWorldCPP-v0",
         size=DIM,
         obs_quantity=OBSTACLES,
         max_steps=MAX_STEPS,
-        render_mode="rgb_array"
-    )
-    check_env(env)
+        render_mode="rgb_array",
+    ))
 
-    model = PPO("MultiInputPolicy", env, verbose=1, ent_coef=ENTROPY_COEF, device="cpu")
+    env = make_vec_env(
+        "gymnasium_env/GridWorldCPP-v0",
+        n_envs=N_ENVS,
+        vec_env_cls=SubprocVecEnv,
+        env_kwargs={
+            "size": DIM,
+            "obs_quantity": OBSTACLES,
+            "max_steps": MAX_STEPS,
+            "render_mode": "rgb_array",
+        },
+    )
+
+    model = PPO(
+        "MultiInputPolicy",
+        env,
+        verbose=1,
+        ent_coef=ENTROPY_COEF,
+        n_steps=N_STEPS,
+        batch_size=BATCH_SIZE,
+        device=DEVICE,
+    )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = f'log/ppo_cpp_{DIM}_{OBSTACLES}_{MAX_STEPS}_{ENTROPY_COEF}_{timestamp}'
@@ -77,24 +103,28 @@ if mode == 'train':
 
 elif mode == 'curriculum':
 
-    print("--- Starting CPP Curriculum Learning Training ---")
-    
+    print(f"--- Starting CPP Curriculum Learning Training (n_envs={N_ENVS}, device={DEVICE}) ---")
+
     model_name = input("Enter model filename (e.g., ppo_cpp_5_3_200_0.05_20260324_100000): ")
     model_path = f'data/{model_name}.zip'
 
-    env = gym.make(        
+    env = make_vec_env(
         "gymnasium_env/GridWorldCPP-v0",
-        size=DIM,
-        obs_quantity=OBSTACLES,
-        max_steps=MAX_STEPS,
-        render_mode="rgb_array"
+        n_envs=N_ENVS,
+        vec_env_cls=SubprocVecEnv,
+        env_kwargs={
+            "size": DIM,
+            "obs_quantity": OBSTACLES,
+            "max_steps": MAX_STEPS,
+            "render_mode": "rgb_array",
+        },
     )
 
     # Carrega os pesos do modelo 5x5 e associa ao novo ambiente
     model = PPO.load(
         model_path,
         env=env,
-        device="cpu"
+        device=DEVICE,
     )
 
     # Continua o treinamento com os pesos já inicializados
