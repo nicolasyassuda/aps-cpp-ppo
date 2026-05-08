@@ -70,6 +70,7 @@ if mode == 'train':
         "gymnasium_env/GridWorldCPP-v0",
         n_envs=N_ENVS,
         vec_env_cls=SubprocVecEnv,
+        vec_env_kwargs={"start_method": "fork"},
         env_kwargs={
             "size": DIM,
             "obs_quantity": OBSTACLES,
@@ -112,6 +113,7 @@ elif mode == 'curriculum':
         "gymnasium_env/GridWorldCPP-v0",
         n_envs=N_ENVS,
         vec_env_cls=SubprocVecEnv,
+        vec_env_kwargs={"start_method": "fork"},
         env_kwargs={
             "size": DIM,
             "obs_quantity": OBSTACLES,
