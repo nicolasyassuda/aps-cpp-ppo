@@ -1,4 +1,5 @@
 from typing import Optional
+from collections import deque
 import numpy as np
 import gymnasium as gym
 
@@ -11,12 +12,28 @@ import pygame
 # The reward function is designed to encourage exploration of new cells and
 # discourage revisiting already-visited cells.
 #
-# Reward function (inspired by deep RL approaches to patrolling/coverage problems):
+# Reward function (defaults tuned for 10x10 / 20x20 with PPO + curriculum transfer):
 #   - +1.0 for visiting a new (unvisited) cell
-#   - -0.3 for revisiting an already-visited cell
-#   - -0.1 step penalty to encourage efficiency
-#   - +10.0 bonus for achieving full coverage (all free cells visited)
-#   - -5.0 penalty when max steps reached without full coverage
+#   - -0.5 for revisiting an already-visited cell
+#   - -0.05 step penalty (small; revisit/wall penalties carry the efficiency signal)
+#   - -0.5 wall/obstacle bump (added on top of step penalty when the agent stays put)
+#   - +20.0 terminal bonus for full coverage
+#   - -2.0 truncation penalty when max_steps hit without full coverage
+#
+# Optional reward shaping (enabled by default, toggle with reward_shaping=False):
+#   - Potential-based BFS: +/-shaping_coef (default 0.3) per step depending on whether
+#     the agent moved toward or away from the nearest unvisited cell (BFS, respecting
+#     obstacles). Preserves the optimal policy (Ng et al. 1999, "Policy invariance
+#     under reward transformations"). The +/- 0.3 magnitude was raised from 0.1 so the
+#     gradient is not dwarfed by the revisit penalty.
+#   - Coverage milestones: one-time bonuses on first crossing (25%->1, 50%->2,
+#     75%->3, 90%->5, 95%->7). Designed to attack end-game stagnation by giving a
+#     strong "push" toward finishing the last cells. Not potential-based -- can
+#     shift the optimal policy slightly in favor of higher coverage, which is
+#     exactly what we want here.
+#
+# All scalar reward terms are constructor-parameterized so reward shaping can be
+# tuned per training run without forking this file.
 #
 # The observation space includes:
 #   - Agent's (x, y) location (normalized)
@@ -34,13 +51,30 @@ class GridWorldCPPEnv(gym.Env):
 
     metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 4}
 
-    def __init__(self, render_mode=None, size: int = 5, obs_quantity: int = 3, max_steps: int = 200):
+    def __init__(self, render_mode=None, size: int = 5, obs_quantity: int = 3, max_steps: int = 200,
+                 reward_shaping: bool = True, shaping_coef: float = 0.3, 
+                 milestone_rewards: bool = True,
+                 step_penalty: float = -0.05, revisit_penalty: float = -0.5,
+                 wall_penalty: float = -0.5, new_cell_reward: float = 1.0,
+                 full_coverage_bonus: float = 20.0, truncation_penalty: float = -2.0):
         self.size = size
         self.window_size = 512
         self.obs_quantity = obs_quantity
         self.obstacles_locations = []
         self.count_steps = 0
         self.max_steps = max_steps
+        self.reward_shaping = reward_shaping
+        self.shaping_coef = shaping_coef
+        self.milestone_rewards = milestone_rewards
+        self.step_penalty = step_penalty
+        self.revisit_penalty = revisit_penalty
+        self.wall_penalty = wall_penalty
+        self.new_cell_reward = new_cell_reward
+        self.full_coverage_bonus = full_coverage_bonus
+        self.truncation_penalty = truncation_penalty
+        # (threshold, bonus) pairs; paid once on first crossing per episode.
+        self._milestones = [(0.25, 1.0), (0.5, 2.0), (0.75, 3.0), (0.9, 5.0), (0.95, 7.0), (0.99, 10.0)]
+        self._obstacle_set: set = set()  # cached for fast BFS lookups
 
         # Track visited cells
         self.visited = set()
@@ -122,6 +156,25 @@ class GridWorldCPPEnv(gym.Env):
                     matrix[i][j] = 2
         self._neighbors = matrix
 
+    def _nearest_unvisited_distance(self, start_pos):
+        # BFS from start_pos to the closest unvisited free cell.
+        # Returns the number of steps; float('inf') if none reachable.
+        if len(self.visited) >= self.total_free_cells:
+            return 0
+        sx, sy = int(start_pos[0]), int(start_pos[1])
+        seen = {(sx, sy)}
+        queue = deque([(sx, sy, 0)])
+        while queue:
+            x, y, d = queue.popleft()
+            if (x, y) not in self.visited and (x, y) not in self._obstacle_set:
+                return d
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < self.size and 0 <= ny < self.size and (nx, ny) not in seen and (nx, ny) not in self._obstacle_set:
+                    seen.add((nx, ny))
+                    queue.append((nx, ny, d + 1))
+        return float('inf')
+
     def reset(self, seed: Optional[int] = None, options: Optional[dict] = None):
         super().reset(seed=seed)
         self.count_steps = 0
@@ -142,6 +195,9 @@ class GridWorldCPPEnv(gym.Env):
         # Mark starting position as visited
         self.visited.add(tuple(self._agent_location))
 
+        # Cache obstacles as a tuple-set for O(1) BFS lookups
+        self._obstacle_set = {tuple(loc) for loc in self.obstacles_locations}
+
         self.set_neighbors(self.obstacles_locations)
 
         observation = self._get_obs()
@@ -155,6 +211,13 @@ class GridWorldCPPEnv(gym.Env):
     def step(self, action):
         direction = self._action_to_direction[action]
         old_location = self._agent_location.copy()
+
+        # Snapshot of distance to nearest unvisited cell BEFORE the move
+        # (used by potential-based reward shaping below).
+        old_dist = self._nearest_unvisited_distance(old_location) if self.reward_shaping else None
+
+        # Snapshot of coverage BEFORE the move (used by milestone rewards below).
+        old_coverage = self.coverage_ratio
 
         # Move agent (clip to grid bounds)
         self._agent_location = np.clip(
@@ -173,31 +236,37 @@ class GridWorldCPPEnv(gym.Env):
         is_new_cell = current_pos not in self.visited
         stayed_in_place = np.array_equal(self._agent_location, old_location)
 
-        # Base step penalty
-        reward = -0.1
+        reward = self.step_penalty
 
         if stayed_in_place:
-            # Hitting wall or obstacle
-            reward -= 0.5
+            reward += self.wall_penalty
         elif is_new_cell:
-            # Reward for exploring new cell
-            reward += 1.0
+            reward += self.new_cell_reward
             self.visited.add(current_pos)
         else:
-            # Penalty for revisiting
-            reward -= 0.3
+            reward += self.revisit_penalty
 
-        # Check if full coverage achieved
+        if self.reward_shaping:
+            new_dist = self._nearest_unvisited_distance(self._agent_location)
+            if old_dist != float('inf') and new_dist != float('inf'):
+                reward += self.shaping_coef * (old_dist - new_dist)
+
+
+        if self.milestone_rewards and is_new_cell:
+            new_coverage = self.coverage_ratio
+            for threshold, bonus in self._milestones:
+                if old_coverage < threshold <= new_coverage:
+                    reward += bonus
+
         full_coverage = len(self.visited) >= self.total_free_cells
         terminated = full_coverage
 
         if full_coverage:
-            reward += 10.0
+            reward += self.full_coverage_bonus
 
-        # Truncation on max steps
         if self.count_steps >= self.max_steps and not terminated:
             truncated = True
-            reward -= 5.0
+            reward += self.truncation_penalty
         else:
             truncated = False
 
